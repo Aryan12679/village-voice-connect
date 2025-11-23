@@ -9,7 +9,11 @@ import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/com
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { toast } from "sonner";
 import Navbar from "@/components/Navbar";
-import { Mic, MicOff, MapPin, Upload } from "lucide-react";
+import { Mic, MicOff, MapPin } from "lucide-react";
+import { Switch } from "@/components/ui/switch";
+import { AlertDialog, AlertDialogAction, AlertDialogCancel, AlertDialogContent, AlertDialogDescription, AlertDialogFooter, AlertDialogHeader, AlertDialogTitle } from "@/components/ui/alert-dialog";
+import { buildSuggestionFromTranscript, ComplaintSuggestion } from "@/lib/ai";
+import { blobToBase64 } from "@/lib/utils";
 
 const categories = [
   { value: "water_supply", label: "जल आपूर्ति / Water Supply" },
@@ -28,19 +32,46 @@ const priorities = [
   { value: "high", label: "उच्च / High" },
 ];
 
+type ComplaintFormOverrides = Partial<{
+  title: string;
+  description: string;
+  category: string;
+  priority: string;
+  village: string;
+  audioUrl: string | null;
+}>;
+
+type AiStatus = "idle" | "listening" | "processing" | "auto-submitting";
+
+const aiStatusMessages: Record<AiStatus, string> = {
+  idle: "तैयार / Ready",
+  listening: "आवाज़ सुनी जा रही है / Listening",
+  processing: "एआई प्रोसेस कर रहा है / Processing",
+  "auto-submitting": "स्वतः शिकायत दर्ज हो रही है / Auto submitting",
+};
+
 const SubmitComplaint = () => {
   const navigate = useNavigate();
   const [user, setUser] = useState<any>(null);
   const [loading, setLoading] = useState(false);
   const [isRecording, setIsRecording] = useState(false);
+  const [aiStatus, setAiStatus] = useState<AiStatus>("idle");
+  const [aiTranscript, setAiTranscript] = useState("");
+  const [autoSubmitEnabled, setAutoSubmitEnabled] = useState(true);
   const [title, setTitle] = useState("");
   const [description, setDescription] = useState("");
   const [category, setCategory] = useState("");
   const [priority, setPriority] = useState("medium");
   const [village, setVillage] = useState("");
   const [location, setLocation] = useState<{ lat: number; lng: number } | null>(null);
+  const recognitionRef = useRef<any>(null);
   const mediaRecorderRef = useRef<MediaRecorder | null>(null);
   const chunksRef = useRef<Blob[]>([]);
+  const [audioUrl, setAudioUrl] = useState<string | null>(null);
+  const [audioUploading, setAudioUploading] = useState(false);
+  const [confirmDialogOpen, setConfirmDialogOpen] = useState(false);
+  const [countdown, setCountdown] = useState(5);
+  const countdownRef = useRef<ReturnType<typeof setInterval> | null>(null);
 
   useEffect(() => {
     const checkUser = async () => {
@@ -83,52 +114,229 @@ const SubmitComplaint = () => {
     }
   }, []);
 
-  const startRecording = async () => {
+  const applySuggestion = (suggestion: ComplaintSuggestion, transcript: string) => {
+    setTitle(suggestion.title);
+    setDescription(suggestion.description);
+    setCategory(suggestion.category);
+    setPriority(suggestion.priority);
+    setAiTranscript(transcript);
+    setAiStatus("idle");
+    setConfirmDialogOpen(true);
+  };
+
+  const uploadAudioRecording = async (blob: Blob) => {
+    if (!user) return null;
+    const path = `${user.id}/${Date.now()}.webm`;
+    setAudioUploading(true);
+    const { error } = await supabase.storage
+      .from("complaint-audio")
+      .upload(path, blob, {
+        cacheControl: "3600",
+        contentType: "audio/webm",
+        upsert: true,
+      });
+    setAudioUploading(false);
+    if (error) {
+      console.error("audio upload error", error);
+      throw error;
+    }
+    const { data } = supabase.storage.from("complaint-audio").getPublicUrl(path);
+    return data?.publicUrl || null;
+  };
+
+  const requestTranscription = async (blob: Blob) => {
+    try {
+      const base64 = await blobToBase64(blob);
+      const { data, error } = await supabase.functions.invoke<{
+        transcript: string;
+        suggestion: ComplaintSuggestion;
+      }>("transcribe", {
+        body: {
+          audioBase64: base64,
+          language: "hi",
+        },
+      });
+
+      if (error) {
+        console.error("transcription function error", error);
+        throw error;
+      }
+
+      return data;
+    } catch (error) {
+      console.error("transcription invoke failed", error);
+      return null;
+    }
+  };
+
+  const handleAudioBlob = async (blob: Blob) => {
+    try {
+      setAiStatus("processing");
+      let url: string | null = null;
+      try {
+        url = await uploadAudioRecording(blob);
+      } catch (error: any) {
+        console.error("audio upload failed", error);
+        toast.error("ऑडियो स्टोर नहीं हो सका, फिर भी एआई जारी रहेगा / Audio storage failed, continuing with AI");
+      }
+      setAudioUrl(url);
+
+      const response = await requestTranscription(blob);
+      const transcript = response?.transcript?.trim() || "Voice recording captured. कृपया स्वतः भरे गए विवरण की जाँच करें.";
+      const suggestion = response?.suggestion || buildSuggestionFromTranscript(transcript);
+
+      applySuggestion(suggestion, transcript);
+    } catch (error) {
+      console.error("handleAudioBlob failure", error);
+      toast.error("रिकॉर्डिंग प्रोसेस नहीं हो सकी / Unable to process recording");
+      setAiStatus("idle");
+    }
+  };
+
+  const startSpeechRecognition = () => {
+    const SpeechRecognitionClass = (window as any).SpeechRecognition || (window as any).webkitSpeechRecognition;
+    if (!SpeechRecognitionClass) {
+      return false;
+    }
+
+    const recognition = new SpeechRecognitionClass();
+    recognition.lang = "hi-IN";
+    recognition.interimResults = true;
+    recognition.maxAlternatives = 1;
+
+    let finalTranscript = "";
+
+    recognition.onstart = () => {
+      setIsRecording(true);
+      setAiStatus("listening");
+      setAiTranscript("");
+    };
+
+    recognition.onresult = (event: any) => {
+      const transcript = Array.from(event.results)
+        .map((result: any) => result[0].transcript)
+        .join(" ")
+        .trim();
+      finalTranscript = transcript;
+      setAiTranscript(transcript);
+    };
+
+    recognition.onerror = (event: any) => {
+      console.error("Speech recognition error", event.error);
+      toast.error("AI ट्रांसक्रिप्शन विफल / AI transcription failed");
+      setIsRecording(false);
+      setAiStatus("idle");
+    };
+
+    recognition.onend = () => {
+      setIsRecording(false);
+      setAiStatus("processing");
+      recognitionRef.current = null;
+      if (!finalTranscript) {
+        setAiStatus("idle");
+        toast.error("कोई आवाज़ कैप्चर नहीं हुई / No speech captured");
+        return;
+      }
+      const suggestion = buildSuggestionFromTranscript(finalTranscript);
+      setAudioUrl(null);
+      applySuggestion(suggestion, finalTranscript);
+    };
+
+    recognitionRef.current = recognition;
+    recognition.start();
+    toast.success("AI रिकॉर्डिंग शुरू / AI recording started");
+    return true;
+  };
+
+  const startMediaRecorderFlow = async () => {
+    if (!navigator.mediaDevices?.getUserMedia) {
+      toast.error("यह डिवाइस रिकॉर्डिंग को सपोर्ट नहीं करता / Device cannot record audio");
+      return;
+    }
     try {
       const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
       const mediaRecorder = new MediaRecorder(stream);
       mediaRecorderRef.current = mediaRecorder;
       chunksRef.current = [];
 
-      mediaRecorder.ondataavailable = (e) => {
-        chunksRef.current.push(e.data);
+      mediaRecorder.ondataavailable = (event) => {
+        if (event.data.size > 0) {
+          chunksRef.current.push(event.data);
+        }
       };
 
-      mediaRecorder.onstop = () => {
+      mediaRecorder.onstop = async () => {
+        stream.getTracks().forEach((track) => track.stop());
+        mediaRecorderRef.current = null;
+        setIsRecording(false);
+        if (!chunksRef.current.length) {
+          setAiStatus("idle");
+          toast.error("रिकॉर्डिंग उपलब्ध नहीं / No recording captured");
+          return;
+        }
         const blob = new Blob(chunksRef.current, { type: "audio/webm" });
-        const audioText = "Voice recording captured (transcription would be implemented with AI)";
-        setDescription(audioText);
-        toast.success("रिकॉर्डिंग पूर्ण / Recording completed");
+        chunksRef.current = [];
+        await handleAudioBlob(blob);
       };
 
       mediaRecorder.start();
       setIsRecording(true);
+      setAiStatus("listening");
+      setAiTranscript("");
       toast.success("रिकॉर्डिंग शुरू / Recording started");
     } catch (error) {
+      console.error("startRecording error", error);
       toast.error("माइक्रोफ़ोन एक्सेस विफल / Microphone access failed");
     }
   };
 
-  const stopRecording = () => {
-    if (mediaRecorderRef.current && isRecording) {
-      mediaRecorderRef.current.stop();
-      mediaRecorderRef.current.stream.getTracks().forEach((track) => track.stop());
-      setIsRecording(false);
+  const startRecording = async () => {
+    const usingSpeechRecognition = startSpeechRecognition();
+    if (!usingSpeechRecognition) {
+      await startMediaRecorderFlow();
     }
   };
 
-  const handleSubmit = async (e: React.FormEvent) => {
-    e.preventDefault();
+  const stopRecording = () => {
+    if (recognitionRef.current && isRecording) {
+      recognitionRef.current.stop();
+      return;
+    }
+    if (mediaRecorderRef.current && isRecording) {
+      setAiStatus("processing");
+      mediaRecorderRef.current.stop();
+    }
+  };
+
+  const submitComplaint = async (overrides?: ComplaintFormOverrides) => {
+    if (!user) return;
+    if (loading) return;
+
+    const payload = {
+      title: overrides?.title ?? title,
+      description: overrides?.description ?? description,
+      category: overrides?.category ?? category,
+      priority: overrides?.priority ?? priority,
+      village: overrides?.village ?? village,
+      audioUrl: overrides?.audioUrl ?? audioUrl,
+    };
+
+    if (!payload.title || !payload.description || !payload.category || !payload.village) {
+      toast.error("एआई डेटा अधूरा है / AI data is incomplete. Please review fields.");
+      return;
+    }
+
     setLoading(true);
 
     try {
       const { error } = await supabase.from("complaints").insert([{
         user_id: user.id,
-        title,
-        description,
-        category: category as any,
-        priority: priority as any,
-        village,
+        title: payload.title,
+        description: payload.description,
+        category: payload.category as any,
+        priority: payload.priority as any,
+        village: payload.village,
+        audio_url: payload.audioUrl || null,
         latitude: location?.lat || null,
         longitude: location?.lng || null,
       }]);
@@ -143,6 +351,62 @@ const SubmitComplaint = () => {
       setLoading(false);
     }
   };
+
+  const handleSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    await submitComplaint();
+  };
+
+  const handleConfirmSubmit = async () => {
+    if (countdownRef.current) {
+      clearInterval(countdownRef.current);
+      countdownRef.current = null;
+    }
+    setConfirmDialogOpen(false);
+    setAiStatus("auto-submitting");
+    await submitComplaint({ audioUrl });
+    setAiStatus("idle");
+  };
+
+  const handleCancelConfirmation = () => {
+    if (countdownRef.current) {
+      clearInterval(countdownRef.current);
+      countdownRef.current = null;
+    }
+    setConfirmDialogOpen(false);
+  };
+
+  useEffect(() => {
+    if (!confirmDialogOpen || !autoSubmitEnabled) {
+      if (countdownRef.current) {
+        clearInterval(countdownRef.current);
+        countdownRef.current = null;
+      }
+      return;
+    }
+
+    setCountdown(5);
+    countdownRef.current = setInterval(() => {
+      setCountdown((prev) => {
+        if (prev <= 1) {
+          if (countdownRef.current) {
+            clearInterval(countdownRef.current);
+            countdownRef.current = null;
+          }
+          handleConfirmSubmit();
+          return 0;
+        }
+        return prev - 1;
+      });
+    }, 1000);
+
+    return () => {
+      if (countdownRef.current) {
+        clearInterval(countdownRef.current);
+        countdownRef.current = null;
+      }
+    };
+  }, [confirmDialogOpen, autoSubmitEnabled]);
 
   if (!user) return null;
 
@@ -190,6 +454,41 @@ const SubmitComplaint = () => {
                   )}
                 </div>
               </div>
+
+              <div className="flex flex-col gap-2 rounded-lg border border-dashed p-4">
+                <div className="flex items-center justify-between">
+                  <div>
+                    <p className="text-sm font-medium">AI ऑटो-सबमिट</p>
+                    <p className="text-xs text-muted-foreground">
+                      रिकॉर्डिंग के बाद एआई स्वतः श्रेणी चुने और शिकायत दर्ज करे
+                    </p>
+                  </div>
+                  <Switch checked={autoSubmitEnabled} onCheckedChange={setAutoSubmitEnabled} />
+                </div>
+                <p className="text-xs text-muted-foreground">
+                  स्थिति: {aiStatusMessages[aiStatus]}
+                </p>
+              </div>
+
+              {aiTranscript && (
+                <div className="rounded-lg border bg-muted/40 p-3 text-sm">
+                  <p className="font-semibold mb-1">AI ट्रांसक्रिप्ट / AI Transcript</p>
+                  <p className="text-muted-foreground whitespace-pre-line">{aiTranscript}</p>
+                </div>
+              )}
+
+              {audioUploading && (
+                <div className="rounded-lg border border-dashed bg-muted/40 p-3 text-sm text-muted-foreground">
+                  ऑडियो अपलोड हो रहा है... / Uploading audio...
+                </div>
+              )}
+
+              {audioUrl && (
+                <div className="rounded-lg border bg-muted/70 p-3 space-y-2">
+                  <p className="text-sm font-medium">रिकॉर्डिंग सुनें / Playback</p>
+                  <audio controls src={audioUrl} className="w-full" />
+                </div>
+              )}
 
               {/* Title */}
               <div className="space-y-2">
@@ -279,6 +578,52 @@ const SubmitComplaint = () => {
           </CardContent>
         </Card>
       </div>
+      <AlertDialog open={confirmDialogOpen} onOpenChange={setConfirmDialogOpen}>
+        <AlertDialogContent>
+          <AlertDialogHeader>
+            <AlertDialogTitle>एआई ने शिकायत तैयार की / AI prepared your complaint</AlertDialogTitle>
+            <AlertDialogDescription>
+              {autoSubmitEnabled
+                ? `स्वतः ${countdown} सेकंड में जमा हो जाएगी जब तक आप रोकें नहीं / Auto submits in ${countdown}s unless you cancel`
+                : "कृपया नीचे विवरण की पुष्टि करें / Please review and confirm."}
+            </AlertDialogDescription>
+          </AlertDialogHeader>
+
+          <div className="rounded-lg bg-muted/40 p-3 text-sm space-y-2">
+            <div>
+              <span className="font-semibold">शीर्षक:</span> {title || "-"}
+            </div>
+            <div>
+              <span className="font-semibold">विवरण:</span> {description || "-"}
+            </div>
+            <div className="flex flex-wrap gap-4">
+              <span className="font-semibold">श्रेणी:</span>
+              <span>{categories.find((c) => c.value === category)?.label || category || "-"}</span>
+            </div>
+            <div className="flex flex-wrap gap-4">
+              <span className="font-semibold">प्राथमिकता:</span>
+              <span>{priorities.find((p) => p.value === priority)?.label || priority}</span>
+            </div>
+            {audioUrl && (
+              <div className="text-xs text-muted-foreground">
+                ऑडियो लिंक संग्रहीत: <a href={audioUrl} target="_blank" rel="noreferrer" className="underline">रिकॉर्डिंग</a>
+              </div>
+            )}
+          </div>
+
+          <AlertDialogFooter>
+            <div className="text-xs text-muted-foreground mr-auto">
+              {autoSubmitEnabled
+                ? `रद्द करें पर क्लिक करके स्वतः जमा रोकें / Click cancel to stop auto submit`
+                : "संतुष्ट होने पर जमा करें / Submit when satisfied"}
+            </div>
+            <AlertDialogCancel onClick={handleCancelConfirmation}>रद्द करें</AlertDialogCancel>
+            <AlertDialogAction onClick={handleConfirmSubmit} disabled={loading}>
+              पुष्टि करें और जमा करें
+            </AlertDialogAction>
+          </AlertDialogFooter>
+        </AlertDialogContent>
+      </AlertDialog>
     </div>
   );
 };

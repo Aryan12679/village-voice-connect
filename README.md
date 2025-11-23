@@ -60,6 +60,12 @@ This project is built with:
 - shadcn-ui
 - Tailwind CSS
 
+### AI voice transcription prerequisites
+
+- Create a Supabase Storage bucket named `complaint-audio` (Public) so recorded audio files can be uploaded from the Submit Complaint screen.
+- Deploy the Supabase Edge Function located at `supabase/functions/transcribe` and set the `OPENAI_API_KEY` secret for that function (or in the project) to enable server-side transcription + categorisation.
+- The frontend expects the Edge Function to be accessible via `supabase.functions.invoke("transcribe")` with the anon key provided in `.env`.
+
 ## How can I deploy this project?
 
 Simply open [Lovable](https://lovable.dev/projects/f040e7cf-c1f0-4854-b7ec-34ed468f6ccb) and click on Share -> Publish.
